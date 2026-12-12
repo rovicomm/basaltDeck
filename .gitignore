@@ -1,0 +1,10 @@
+# Rebuilt or fetched by setup.ps1
+deckvenv/
+wheelhouse/
+hidapi.dll
+
+# Render output
+tiles/
+
+__pycache__/
+*.pyc
