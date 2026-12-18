@@ -8,3 +8,8 @@ tiles/
 
 __pycache__/
 *.pyc
+
+# PyInstaller output (build.ps1)
+build/
+dist/
+*.spec

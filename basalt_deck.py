@@ -9,7 +9,7 @@ strip shows the engine state as text.
 Usage:
   basalt_deck.py [--base URL] [--fps 15] [--mode full|strip] [--push]
                  [--out tiles/] [--sheet] [--frames N] [--still]
-                 [--brightness 80] [--activity 0..1]
+                 [--brightness 80] [--activity 0..1] [--tray]
 
 The map is a still grey image while Basalt is idle. While a request runs
 (prefill or decode) each cell heats in the ember scale by its expert lookups
@@ -18,12 +18,15 @@ a second, with sparks, glow and ripples. --activity fakes a load for a preview.
 Without --push the tiles are written to --out for inspection or manual import
 into the Stream Deck app. With --push the deck is driven over USB directly
 (pip install streamdeck pillow; run on the machine the XL is plugged into).
+--tray (implies --push) runs from the system tray instead of a console; the
+built exe does that when started with no arguments.
 """
 
 import argparse
 import json
 import math
 import random
+import sys
 import threading
 import time
 import urllib.error
@@ -465,7 +468,8 @@ class DeckLink:
     def __init__(self, brightness):
         # Windows: the HIDAPI transport loads by bare name, which misses the
         # script folder; prime the loader so its lookup hits the loaded module.
-        here = Path(__file__).resolve().parent
+        # A onefile exe unpacks the bundled DLL into sys._MEIPASS.
+        here = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
         dll = here / "hidapi.dll"
         if dll.exists():
             import ctypes
@@ -542,50 +546,107 @@ class DeckLink:
         self.deck = None
 
 
+# ---------------------------------------------------------------- tray
+def tray_icon(busy, size=64):
+    """The tray and exe icon: one hex with a dark rim, grey at rest and ember
+    while Basalt works, so it reads on light and dark taskbars alike."""
+    ss = 4
+    img = Image.new("RGBA", (size * ss, size * ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    c = size * ss / 2
+
+    def hexagon(r):
+        return [(c + r * math.cos(math.pi / 3 * k - math.pi / 2),
+                 c + r * math.sin(math.pi / 3 * k - math.pi / 2)) for k in range(6)]
+
+    draw.polygon(hexagon(size * ss * 0.5), fill=BG)
+    draw.polygon(hexagon(size * ss * 0.38), fill=heat_at(0.64) if busy else TIER_COL[0])
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def status_of(link, state, locked):
+    """(deck, basalt) lines for the tray."""
+    deck = "connected" if link is not None and link.deck is not None else "waiting"
+    if locked:
+        return deck, "locked"
+    if state is None:
+        return deck, "connecting"
+    slots = state.get("slots") or []
+    st = (state.get("live") or {}).get("state") or (slots[0].get("state") if slots else None)
+    return deck, str(st or "idle").lower()
+
+
+class Tray:
+    """System tray icon: status lines, the Basalt panel link and Quit."""
+
+    def __init__(self, base, stop):
+        import pystray
+        import webbrowser
+        self.stop = stop
+        self.lines = ["Deck: waiting", "Basalt: connecting"]
+        self.busy = False
+        self.images = {b: tray_icon(b) for b in (False, True)}
+        item = pystray.MenuItem
+        self.icon = pystray.Icon(
+            "basalt_deck", self.images[False], "Basalt Deck",
+            menu=pystray.Menu(
+                item(lambda _: self.lines[0], None, enabled=False),
+                item(lambda _: self.lines[1], None, enabled=False),
+                pystray.Menu.SEPARATOR,
+                item("Open Basalt panel", lambda: webbrowser.open(base)),
+                item("Quit", self.quit)))
+
+    def quit(self):
+        self.stop.set()
+        self.icon.stop()
+
+    def update(self, deck, basalt, busy):
+        self.lines = [f"Deck: {deck}", f"Basalt: {basalt}"]
+        if busy != self.busy:
+            self.busy = busy
+            self.icon.icon = self.images[busy]
+        self.icon.title = "Basalt Deck - " + ", ".join(self.lines)
+        self.icon.update_menu()
+        print(", ".join(self.lines))
+
+
+def single_instance(name="Local\\basalt_deck"):
+    """Hold a named mutex so a second tray copy does not fight over the deck.
+    Returns the handle (keep it alive), or None if another copy holds it."""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = k32.CreateMutexW(None, False, name)
+    if ctypes.get_last_error() == 183:         # ERROR_ALREADY_EXISTS
+        return None
+    return handle
+
+
+def log_to_file():
+    """A windowed exe has no stdout/stderr; send them to a log so a crash or
+    the deck messages can still be read."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    import os
+    folder = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "basalt_deck"
+    folder.mkdir(parents=True, exist_ok=True)
+    log = open(folder / "basalt_deck.log", "w", buffering=1, encoding="utf-8")
+    sys.stdout = sys.stdout or log
+    sys.stderr = sys.stderr or log
+
+
 # ---------------------------------------------------------------- main
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--base", default="http://127.0.0.1:11435")
-    ap.add_argument("--fps", type=float, default=15)
-    ap.add_argument("--mode", choices=["strip", "full"], default="full",
-                    help="full: hex field on all 32 keys; strip: bottom row shows stats")
-    ap.add_argument("--push", action="store_true", help="drive the XL over USB")
-    ap.add_argument("--out", default="tiles", help="tile directory when not pushing")
-    ap.add_argument("--sheet", action="store_true", help="also save full canvas PNGs")
-    ap.add_argument("--frames", type=int, default=0, help="render N frames then exit")
-    ap.add_argument("--still", action="store_true", help="one frozen frame, no flares")
-    ap.add_argument("--brightness", type=int, default=80, help="deck brightness 0-100")
-    ap.add_argument("--activity", type=float, default=None,
-                    help="fake a load of 0..1 instead of following Basalt")
-    args = ap.parse_args()
-
-    saver_h = H if args.mode == "full" else H - STRIP_H
-    field = ExpertField(W, saver_h)
-    # the feed drives the strip and, in both modes, how lively the field is
-    feed = None
-    if args.mode == "strip" or args.activity is None:
-        feed = StateFeed(args.base)
-        feed.start()
-
-    link = None
-    if args.push:
-        link = DeckLink(args.brightness)
-        if not link.connect():
-            raise SystemExit("no Stream Deck XL found (is the Elgato app holding it?)")
-
-    out = Path(args.out)
-    if link is None or args.sheet:
-        out.mkdir(parents=True, exist_ok=True)
-    if feed and args.still and link is None:
-        # a one-shot render should show real data, so give the feed a moment
-        deadline = time.monotonic() + 3
-        while feed.snapshot() == (None, False) and time.monotonic() < deadline:
-            time.sleep(0.05)
-
+def run_loop(args, field, feed, link, out, stop, on_status=None):
+    """Render until stop is set (or --frames / a one-shot --still is done);
+    resets the deck on the way out. on_status(deck, basalt, busy) is called
+    at most once a second, when the status changes. Returns frames rendered."""
+    saver_h = field.h
     period = 1 / max(0.1, args.fps)
     n = 0
+    last, next_status = None, 0.0
     try:
-        while True:
+        while not stop.is_set():
             t_start = time.monotonic()
             canvas = Image.new("RGB", (W, H), BG)
             state, locked = feed.snapshot() if feed else (None, False)
@@ -607,6 +668,12 @@ def main():
             else:
                 for key, tile in tiles:
                     tile.save(out / f"key_{key // COLS}_{key % COLS}.png")
+            if on_status is not None and t_start >= next_status:
+                next_status = t_start + 1
+                st = (*status_of(link, state, locked), level > 0)
+                if st != last:
+                    last = st
+                    on_status(*st)
             n += 1
             if args.frames and n >= args.frames:
                 break
@@ -618,6 +685,89 @@ def main():
     finally:
         if link is not None:
             link.close()
+    return n
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--base", default="http://127.0.0.1:11435")
+    ap.add_argument("--fps", type=float, default=15)
+    ap.add_argument("--mode", choices=["strip", "full"], default="full",
+                    help="full: hex field on all 32 keys; strip: bottom row shows stats")
+    ap.add_argument("--push", action="store_true", help="drive the XL over USB")
+    ap.add_argument("--tray", action="store_true",
+                    help="run from the system tray (implies --push)")
+    ap.add_argument("--out", default="tiles", help="tile directory when not pushing")
+    ap.add_argument("--sheet", action="store_true", help="also save full canvas PNGs")
+    ap.add_argument("--frames", type=int, default=0, help="render N frames then exit")
+    ap.add_argument("--still", action="store_true", help="one frozen frame, no flares")
+    ap.add_argument("--brightness", type=int, default=80, help="deck brightness 0-100")
+    ap.add_argument("--activity", type=float, default=None,
+                    help="fake a load of 0..1 instead of following Basalt")
+    argv = sys.argv[1:]
+    if getattr(sys, "frozen", False) and not argv:
+        argv = ["--tray"]                       # the exe, double-clicked
+    args = ap.parse_args(argv)
+
+    mutex = None
+    if args.tray:
+        args.push = True
+        mutex = single_instance()
+        if mutex is None:                       # before the log: don't truncate the running copy's
+            print("basalt_deck is already running")
+            return
+        log_to_file()
+
+    saver_h = H if args.mode == "full" else H - STRIP_H
+    field = ExpertField(W, saver_h)
+    # the feed drives the strip and, in both modes, how lively the field is
+    feed = None
+    if args.mode == "strip" or args.activity is None:
+        feed = StateFeed(args.base)
+        feed.start()
+
+    link = None
+    if args.push:
+        link = DeckLink(args.brightness)
+        # the tray waits for the deck (push() retries); the console gives up
+        if not link.connect() and not args.tray:
+            raise SystemExit("no Stream Deck XL found (is the Elgato app holding it?)")
+
+    out = Path(args.out)
+    if link is None or args.sheet:
+        out.mkdir(parents=True, exist_ok=True)
+    if feed and args.still and link is None:
+        # a one-shot render should show real data, so give the feed a moment
+        deadline = time.monotonic() + 3
+        while feed.snapshot() == (None, False) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    stop = threading.Event()
+    if args.tray:
+        # the tray owns the main thread; rendering runs on a worker, and
+        # whichever ends first (Quit, or the loop) takes the other down
+        tray = Tray(args.base, stop)
+        done = {}
+
+        def work():
+            try:
+                done["n"] = run_loop(args, field, feed, link, out, stop, tray.update)
+            finally:
+                tray.icon.stop()
+
+        worker = threading.Thread(target=work, name="render")
+
+        def setup(icon):
+            icon.visible = True
+            worker.start()
+
+        tray.icon.run(setup=setup)
+        stop.set()
+        if worker.is_alive():
+            worker.join()
+        n = done.get("n", 0)
+    else:
+        n = run_loop(args, field, feed, link, out, stop)
     print(f"rendered {n} frames" + (" (pushed to the deck)" if link else f" -> {out}"))
 
 

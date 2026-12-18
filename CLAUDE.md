@@ -8,7 +8,7 @@ A single-script daemon, `basalt_deck.py`, that renders the Basalt panel onto an 
 
 ## Commands
 
-Everything runs from the venv at `deckvenv\` (Python 3.13; deps are only `pillow` and `streamdeck`).
+Everything runs from the venv at `deckvenv\` (Python 3.13; deps are `pillow`, `streamdeck` and `pystray`, the last only for `--tray`; `build.ps1` adds `pyinstaller`).
 
 ```powershell
 # Full bootstrap: creates the venv, installs deps, fetches hidapi.dll, then runs the daemon in the foreground
@@ -25,7 +25,15 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 
 # Render N animated frames to disk, then exit
 .\deckvenv\Scripts\python.exe basalt_deck.py --frames 20 --sheet
+
+# Drive the deck from the system tray instead of a console (implies --push)
+.\deckvenv\Scripts\python.exe basalt_deck.py --tray
+
+# Build dist\basalt_deck.exe: one windowed onefile exe with hidapi.dll inside (runs setup.ps1 -NoRun first)
+powershell -ExecutionPolicy Bypass -File build.ps1
 ```
+
+The exe started with no arguments runs as `--tray`; with arguments it takes them as given (it has no console, so `--help` and errors are not shown). In tray mode stdout/stderr go to `%LOCALAPPDATA%\basalt_deck\basalt_deck.log`, overwritten each launch.
 
 Without `--push`, tiles go to `--out` (default `tiles\`) as `key_{row}_{col}.png`, overwritten each frame; `--sheet` adds `canvas_NNNN.png`. This is the way to check rendering changes without a deck attached. The default `--mode full` gives the map all 32 keys; `--mode strip` reserves the bottom row for the stats strip. Both modes read the Basalt feed, since it supplies the map data.
 
@@ -39,6 +47,7 @@ The main loop composes one 768x384 canvas per frame, then crops it into 32 tiles
 - `render_strip()` — the bottom key row in the optional `strip` mode (off by default): model and version, engine state with tokens/s (live while generating, otherwise the last request's), and context use with a fill bar. Text uses the built-in 5x7 bitmap font `_FONT` (upper-case only; characters missing from the table render as `-`), so new characters need a glyph added.
 - `StateFeed` — daemon thread reading SSE from `{--base}/api/state/stream`, keeping the latest `event: state` JSON payload (fields used: `experts_map`, `engine.model/version/context`, `live.state/tok_s`, `slots[0].state/tok_s/ctx_used/n_ctx`, `requests[0].decode_tok_s`). It reconnects forever; the strip shows "CONNECTING" when a connect fails and "LOCKED" on 401. The default `--base` is a Basalt server on the same machine, `http://127.0.0.1:11435`; pass `--base` for one elsewhere.
 - `DeckLink` — the USB side of `--push` (see Gotchas). `--push --still` holds the frozen frame on the deck until Ctrl-C.
+- `run_loop()` — the per-frame loop, run straight from `main()` in console mode. Under `--tray` it runs on a `render` worker thread while `Tray` (pystray, imported lazily) owns the main thread; Quit sets the `stop` event and the worker resets the deck on its way out, and if the worker ends first it stops the tray. The tray shows deck and Basalt status (`status_of()`, pushed at most once a second, only on change), and `tray_icon()` (also the exe icon) turns ember only while Basalt works. `--tray` holds a named mutex (`single_instance()`) so a second copy exits instead of fighting over the deck, and it waits for the deck rather than exiting when none is found.
 
 ## Gotchas
 
@@ -46,5 +55,6 @@ The main loop composes one 768x384 canvas per frame, then crops it into 32 tiles
 - **Key image format**: the XL expects 96x96 JPEG, flipped on both axes, so tiles must go through `PILHelper.to_native_key_format(deck, tile)` before `set_key_image`; raw RGB bytes show garbage.
 - **Device selection**: an Elgato pedal is attached to the same machine, so `DeckLink.connect()` picks the deck by `deck_type() == "Stream Deck XL"`, never `decks[0]`. The Elgato Stream Deck app must not be holding the device.
 - **Reconnects**: `DeckLink.push()` swallows transport errors, drops the deck and retries every 2 s, so the render loop never dies on an unplug. It also caches each key's last raw bytes and skips unchanged keys; clear `sent` whenever the deck is reopened.
+- **Frozen exe**: PyInstaller unpacks `hidapi.dll` into `sys._MEIPASS`, which is where `DeckLink` preloads it from when frozen. pystray picks its backend by dynamic import, so `build.ps1` passes `--hidden-import pystray._win32`; drop it and the exe fails at tray start. `--noconsole` leaves `sys.stdout`/`stderr` as `None`, which is why `--tray` calls `log_to_file()` (after the mutex check, so a refused second copy doesn't truncate the running copy's log).
 - **wheelhouse\\**: offline fallback for `setup.ps1`, but its Pillow wheels are cp312 (one of them Linux) while the venv is Python 3.13, so the offline install only covers `streamdeck`.
 - **Public repo**: this is pushed to a public GitHub repo, so keep LAN addresses, usernames and local user paths out of tracked files.
