@@ -9,7 +9,7 @@ strip shows the engine state as text.
 Usage:
   basalt_deck.py [--base URL] [--fps 15] [--mode full|strip] [--push]
                  [--out tiles/] [--sheet] [--frames N] [--still]
-                 [--brightness 80] [--activity 0..1] [--tray]
+                 [--brightness 80] [--activity 0..1] [--tray] [--set-key]
 
 The map is a still grey image while Basalt is idle. While a request runs
 (prefill or decode) each cell heats in the ember scale by its expert lookups
@@ -20,6 +20,9 @@ into the Stream Deck app. With --push the deck is driven over USB directly
 (pip install streamdeck pillow; run on the machine the XL is plugged into).
 --tray (implies --push) runs from the system tray instead of a console; the
 built exe does that when started with no arguments.
+
+--set-key opens a window to enter the Basalt API key for --base (also in the
+tray menu). It is kept in Windows Credential Manager, never in a file.
 """
 
 import argparse
@@ -391,6 +394,158 @@ def render_strip(state, locked, h=KEY, w=W):
     return img
 
 
+# ---------------------------------------------------------------- API key
+# The key lives in Windows Credential Manager, which encrypts it under the
+# user's Windows login. Never print, log or pass it on a command line.
+CRED_GENERIC = 1
+CRED_PERSIST_LOCAL_MACHINE = 2
+ERROR_NOT_FOUND = 1168
+
+
+def _cred_target(base):
+    """One entry per server, so a key is never sent to a different --base."""
+    return "basalt_deck:" + base.rstrip("/")
+
+
+def _cred_api():
+    """(advapi32, CREDENTIALW), or an OSError where there is no such store."""
+    if sys.platform != "win32":
+        raise OSError("saving an API key needs Windows Credential Manager")
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class CREDENTIALW(ctypes.Structure):
+        _fields_ = [("Flags", wt.DWORD), ("Type", wt.DWORD),
+                    ("TargetName", wt.LPWSTR), ("Comment", wt.LPWSTR),
+                    ("LastWritten", wt.FILETIME),
+                    ("CredentialBlobSize", wt.DWORD),
+                    ("CredentialBlob", ctypes.c_void_p),
+                    ("Persist", wt.DWORD), ("AttributeCount", wt.DWORD),
+                    ("Attributes", ctypes.c_void_p),
+                    ("TargetAlias", wt.LPWSTR), ("UserName", wt.LPWSTR)]
+
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    api.CredWriteW.argtypes = [ctypes.POINTER(CREDENTIALW), wt.DWORD]
+    api.CredReadW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD,
+                              ctypes.POINTER(ctypes.POINTER(CREDENTIALW))]
+    api.CredDeleteW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD]
+    api.CredFree.argtypes = [ctypes.c_void_p]
+    api.CredFree.restype = None
+    return api, CREDENTIALW
+
+
+def load_key(base):
+    """The saved API key for this server, or None."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    api, cred_t = _cred_api()
+    ptr = ctypes.POINTER(cred_t)()
+    if not api.CredReadW(_cred_target(base), CRED_GENERIC, 0, ctypes.byref(ptr)):
+        err = ctypes.get_last_error()
+        if err == ERROR_NOT_FOUND:
+            return None
+        raise ctypes.WinError(err)
+    try:
+        c = ptr.contents
+        return ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize).decode("utf-8") or None
+    finally:
+        api.CredFree(ptr)
+
+
+def save_key(base, key):
+    import ctypes
+    api, cred_t = _cred_api()
+    raw = key.encode("utf-8")
+    blob = ctypes.create_string_buffer(raw, len(raw))
+    cred = cred_t(Type=CRED_GENERIC, TargetName=_cred_target(base),
+                  Comment="Basalt API key for the Stream Deck",
+                  CredentialBlobSize=len(raw),
+                  CredentialBlob=ctypes.cast(blob, ctypes.c_void_p),
+                  Persist=CRED_PERSIST_LOCAL_MACHINE, UserName="basalt")
+    if not api.CredWriteW(ctypes.byref(cred), 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def delete_key(base):
+    import ctypes
+    api, _ = _cred_api()
+    if not api.CredDeleteW(_cred_target(base), CRED_GENERIC, 0):
+        err = ctypes.get_last_error()
+        if err != ERROR_NOT_FOUND:
+            raise ctypes.WinError(err)
+
+
+def try_load_key(base):
+    """load_key, but a store that cannot be read counts as no key."""
+    try:
+        return load_key(base)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"cannot read the saved API key: {type(e).__name__}")
+        return None
+
+
+def key_problem(key):
+    """Why this text cannot be an API key, or None if it can."""
+    if not key:
+        return "Enter a key."
+    if any(ch.isspace() or not ch.isprintable() for ch in key):
+        return "The key contains a space or line break."
+    return None
+
+
+def key_window(base):
+    """Ask for the API key in a small window and save it."""
+    import tkinter as tk
+    from tkinter import ttk
+    root = tk.Tk()
+    root.title("Basalt API key")
+    root.resizable(False, False)
+    box = ttk.Frame(root, padding=14)
+    box.grid()
+    ttk.Label(box, text=f"API key for {base}").grid(columnspan=2, sticky="w")
+    entry = ttk.Entry(box, show="\u2022", width=46)
+    entry.grid(columnspan=2, pady=(6, 4))
+    note = ttk.Label(box, text="Stored encrypted in Windows Credential Manager.")
+    note.grid(columnspan=2, sticky="w", pady=(0, 10))
+
+    def save(_=None):
+        key = entry.get().strip()
+        problem = key_problem(key)
+        if problem is None:
+            try:
+                save_key(base, key)
+            except OSError as e:
+                problem = f"Windows could not save the key (error {getattr(e, 'winerror', None)})."
+        if problem is None:
+            root.destroy()
+        else:
+            note.config(text=problem, foreground="#B00020")
+
+    ttk.Button(box, text="Save", command=save).grid(row=3, column=0, sticky="e", padx=(0, 6))
+    ttk.Button(box, text="Cancel", command=root.destroy).grid(row=3, column=1, sticky="w")
+    box.columnconfigure(0, weight=1)
+    root.bind("<Return>", save)
+    root.bind("<Escape>", lambda _: root.destroy())
+    root.attributes("-topmost", True)           # opened from the tray: come to the front
+    root.after(50, lambda: (root.focus_force(), entry.focus_set()))
+    root.mainloop()
+
+
+def open_key_window(base):
+    """Run key_window in its own process: tkinter and the tray each want a main
+    thread. The child saves the key itself, so it never travels between them."""
+    import os
+    import subprocess
+    cmd = [sys.executable]
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"   # the child unpacks its own copy
+    else:
+        cmd.append(str(Path(__file__).resolve()))
+    return subprocess.Popen(cmd + ["--set-key", "--base", base], env=env)
+
+
 # ---------------------------------------------------------------- SSE feed
 class StateFeed(threading.Thread):
     def __init__(self, base):
@@ -398,7 +553,19 @@ class StateFeed(threading.Thread):
         self.base = base.rstrip("/")
         self.lock = threading.Lock()
         self.state = None
-        self.locked = False
+        self.locked = False                     # or why Basalt refused us
+        self.key = try_load_key(self.base)
+        self.wake = threading.Event()
+
+    def set_key(self, key):
+        """Use this key from the next connect on, and cut a retry wait short."""
+        with self.lock:
+            self.key = key
+        self.wake.set()
+
+    def _wait(self, seconds):
+        self.wake.wait(seconds)
+        self.wake.clear()
 
     def _set(self, state, locked):
         with self.lock:
@@ -408,16 +575,24 @@ class StateFeed(threading.Thread):
         while True:
             # Connect. Only a failed connect drops the last state, so a quiet
             # stream that times out and reconnects does not blank the strip.
+            with self.lock:
+                key = self.key
+            req = urllib.request.Request(self.base + "/api/state/stream")
+            if key:
+                # unredirected: a redirect must not carry the key elsewhere.
+                # http.client writes Latin-1, so this puts UTF-8 on the wire.
+                req.add_unredirected_header(
+                    "Authorization", "Bearer " + key.encode("utf-8").decode("latin-1"))
             try:
-                resp = urllib.request.urlopen(self.base + "/api/state/stream",
-                                              timeout=30)
+                resp = urllib.request.urlopen(req, timeout=30)
             except urllib.error.HTTPError as e:
-                self._set(None, e.code == 401)
-                time.sleep(5)
+                refused = "API key rejected" if key else "API key needed"
+                self._set(None, refused if e.code == 401 else False)
+                self._wait(5)
                 continue
             except Exception:
                 self._set(None, False)
-                time.sleep(3)
+                self._wait(3)
                 continue
             try:
                 with resp:
@@ -438,7 +613,7 @@ class StateFeed(threading.Thread):
                                     self.state = data
             except Exception:
                 pass
-            time.sleep(1)
+            self._wait(1)
 
     def snapshot(self):
         with self.lock:
@@ -568,7 +743,7 @@ def status_of(link, state, locked):
     """(deck, basalt) lines for the tray."""
     deck = "connected" if link is not None and link.deck is not None else "waiting"
     if locked:
-        return deck, "locked"
+        return deck, locked
     if state is None:
         return deck, "connecting"
     slots = state.get("slots") or []
@@ -577,12 +752,17 @@ def status_of(link, state, locked):
 
 
 class Tray:
-    """System tray icon: status lines, the Basalt panel link and Quit."""
+    """System tray icon: status lines, the Basalt panel link, the API key
+    and Quit."""
 
-    def __init__(self, base, stop):
+    def __init__(self, base, stop, feed=None):
         import pystray
         import webbrowser
+        self.base = base
         self.stop = stop
+        self.feed = feed
+        self.key_proc = None
+        self.has_key = try_load_key(base) is not None
         self.lines = ["Deck: waiting", "Basalt: connecting"]
         self.busy = False
         self.images = {b: tray_icon(b) for b in (False, True)}
@@ -594,7 +774,35 @@ class Tray:
                 item(lambda _: self.lines[1], None, enabled=False),
                 pystray.Menu.SEPARATOR,
                 item("Open Basalt panel", lambda: webbrowser.open(base)),
+                item("Set API key...", self.set_key),
+                item("Remove API key", self.remove_key, enabled=lambda _: self.has_key),
+                pystray.Menu.SEPARATOR,
                 item("Quit", self.quit)))
+
+    def set_key(self):
+        if self.key_proc is not None and self.key_proc.poll() is None:
+            return                              # its window is already open
+        self.key_proc = open_key_window(self.base)
+
+        def watch(proc):
+            proc.wait()
+            self.reload_key()
+
+        threading.Thread(target=watch, args=(self.key_proc,), daemon=True).start()
+
+    def remove_key(self):
+        try:
+            delete_key(self.base)
+        except OSError as e:
+            print(f"cannot remove the saved API key: {type(e).__name__}")
+        self.reload_key()
+
+    def reload_key(self):
+        key = try_load_key(self.base)
+        self.has_key = key is not None
+        if self.feed is not None:
+            self.feed.set_key(key)
+        self.icon.update_menu()
 
     def quit(self):
         self.stop.set()
@@ -704,10 +912,15 @@ def main():
     ap.add_argument("--brightness", type=int, default=80, help="deck brightness 0-100")
     ap.add_argument("--activity", type=float, default=None,
                     help="fake a load of 0..1 instead of following Basalt")
+    ap.add_argument("--set-key", action="store_true",
+                    help="open a window to save the Basalt API key, then exit")
     argv = sys.argv[1:]
     if getattr(sys, "frozen", False) and not argv:
         argv = ["--tray"]                       # the exe, double-clicked
     args = ap.parse_args(argv)
+    if args.set_key:                            # works while the tray is running
+        key_window(args.base)
+        return
 
     mutex = None
     if args.tray:
@@ -746,7 +959,7 @@ def main():
     if args.tray:
         # the tray owns the main thread; rendering runs on a worker, and
         # whichever ends first (Quit, or the loop) takes the other down
-        tray = Tray(args.base, stop)
+        tray = Tray(args.base, stop, feed)
         done = {}
 
         def work():
